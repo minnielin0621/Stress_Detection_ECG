@@ -1,0 +1,2 @@
+features,accuracy,f1_score,roc_auc,precision,recall,specificity,fpr,TN,FP,FN,TP,train_windows,validation,test_windows,train_participants,test_participants
+32,0.6553958089352901,0.5900400177856826,0.7378375066198948,0.5001758970750829,0.7192671821926718,0.6217865835108001,0.37821341648919987,32701,19891,7769,19905,,5-fold subject-grouped OOF,80266,,127

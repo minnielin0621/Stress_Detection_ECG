@@ -8,7 +8,7 @@ import numpy as np
 import pandas as pd
 
 from sklearn.svm import SVC
-from sklearn.model_selection import GroupShuffleSplit
+from sklearn.model_selection import GroupKFold
 from sklearn.preprocessing import StandardScaler
 from sklearn.impute import SimpleImputer
 from sklearn.pipeline import Pipeline
@@ -140,23 +140,26 @@ def create_stress_labels(data):
         .str.lower()
     )
 
-    # Only keep mental stress and baseline
+    # Normalize activity category aliases while retaining all valid conditions.
+    aliases = {
+        "low_physical_activity": "low_activity",
+        "moderate_physical_activity": "moderate_activity",
+        "high_physical_activity": "high_activity",
+    }
+    data["category"] = data["category"].replace(aliases)
+
     valid_categories = [
-        "mental_stress",
-        "baseline"
+        "mental_stress", "baseline", "low_activity",
+        "moderate_activity", "high_activity"
     ]
+    unknown = sorted(set(data["category"].dropna()) - set(valid_categories))
+    if unknown:
+        raise ValueError(f"Unknown categories (check label mapping): {unknown}")
+    if data["category"].isna().any():
+        raise ValueError("Missing category values; cannot assign stress labels")
 
-    before = len(data)
-
-    data = data.loc[
-        data["category"].isin(valid_categories)
-    ].copy()
-
-    print("\nExcluded physical activity windows:",
-          before - len(data))
-
-    # mental_stress = 1
-    # baseline = 0
+    print("\nAll activity conditions retained; no physical activity windows excluded.")
+    # mental_stress = 1; baseline and all physical activities = 0
 
     data["stress_label"] = (
         data["category"] == "mental_stress"
@@ -189,88 +192,30 @@ def create_stress_labels(data):
 # ============================================================
 
 def split_data(data, args):
-
-    y = data["stress_label"]
-
+    # OOF：每位受試者恰好一次作為測試集
     groups = data["participant_id"]
-
-    splitter = GroupShuffleSplit(
-        n_splits=1,
-        test_size=args.test_size,
-        random_state=args.random_state
+    splitter = GroupKFold(n_splits=5)
+    fold_ids = np.zeros(len(data), dtype=int)
+    split_records = []
+    for fold, (train_idx, test_idx) in enumerate(
+        splitter.split(data, data["stress_label"], groups), start=1
+    ):
+        train_subjects = set(groups.iloc[train_idx])
+        test_subjects = set(groups.iloc[test_idx])
+        assert train_subjects.isdisjoint(test_subjects), "Subject leakage detected!"
+        fold_ids[test_idx] = fold
+        for subject in sorted(train_subjects):
+            split_records.append({"fold": fold, "participant_id": subject, "split": "train"})
+        for subject in sorted(test_subjects):
+            split_records.append({"fold": fold, "participant_id": subject, "split": "test"})
+    assert (fold_ids > 0).all()
+    assert data.groupby("participant_id")["participant_id"].size().size == groups.nunique()
+    data = data.copy()
+    data["fold"] = fold_ids
+    pd.DataFrame(split_records).to_csv(
+        os.path.join(args.output_dir, "subject_split.csv"), index=False
     )
-
-    train_idx, test_idx = next(
-        splitter.split(data, y, groups)
-    )
-
-    train_data = data.iloc[
-        train_idx
-    ].copy()
-
-    test_data = data.iloc[
-        test_idx
-    ].copy()
-
-    train_subjects = set(
-        train_data["participant_id"]
-    )
-
-    test_subjects = set(
-        test_data["participant_id"]
-    )
-
-    # Check subject leakage
-    overlap = train_subjects.intersection(
-        test_subjects
-    )
-
-    if overlap:
-        raise ValueError(
-            f"Subject leakage detected: {overlap}"
-        )
-
-    if train_data["stress_label"].nunique() != 2:
-        raise ValueError(
-            "Training data must contain both classes."
-        )
-
-    if test_data["stress_label"].nunique() != 2:
-        raise ValueError(
-            "Testing data must contain both classes."
-        )
-
-    print("\nTraining participants:",
-          len(train_subjects))
-
-    print("Testing participants:",
-          len(test_subjects))
-
-    print("Training windows:", len(train_data))
-
-    print("Testing windows:", len(test_data))
-
-    # Save subject split
-    split_table = pd.DataFrame({
-
-        "participant_id":
-            sorted(train_subjects)
-            + sorted(test_subjects),
-
-        "split":
-            ["train"] * len(train_subjects)
-            + ["test"] * len(test_subjects)
-    })
-
-    split_table.to_csv(
-        os.path.join(
-            args.output_dir,
-            "subject_split.csv"
-        ),
-        index=False
-    )
-
-    return train_data, test_data
+    return data
 
 
 # ============================================================
@@ -305,125 +250,63 @@ def train_svm(
     # Prepare features and labels
     # --------------------------------------------------------
 
-    X_train = train_data[
-        features
-    ].copy()
-
-    X_test = test_data[
-        features
-    ].copy()
-
-    X_train = X_train.replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
-
-    X_test = X_test.replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
-
-    y_train = train_data[
-        "stress_label"
-    ].astype(int)
-
-    y_test = test_data[
-        "stress_label"
-    ].astype(int)
-
-    # Reject features entirely missing in training
-    all_missing = X_train.columns[
-        X_train.isna().all()
-    ].tolist()
-
-    if all_missing:
-        raise ValueError(
-            f"All-missing training features: {all_missing}"
-        )
-
-    print("Training shape:", X_train.shape)
-
-    print("Testing shape:", X_test.shape)
-
-    print("Training missing values:",
-          X_train.isna().sum().sum())
-
-    print("Testing missing values:",
-          X_test.isna().sum().sum())
-
-    # --------------------------------------------------------
-    # Build SVM pipeline
-    # --------------------------------------------------------
-
-    model = Pipeline([
-
-        # Fill missing values using training median
-        (
-            "imputer",
-            SimpleImputer(
-                strategy="median"
-            )
-        ),
-
-        # Standardize ECG features
-        (
-            "scaler",
-            StandardScaler()
-        ),
-
-        # RBF Support Vector Machine
-        (
-            "svm",
-            SVC(
-                kernel="rbf",
-                C=args.C,
-                gamma="scale",
-                class_weight="balanced",
-                probability=False,
-                cache_size=args.cache_size,
-                verbose=True,
-                random_state=args.random_state
-            )
-        )
-    ])
-
-    # --------------------------------------------------------
-    # Train
-    # --------------------------------------------------------
-
-    print("\nTraining SVM...")
-
+    # 五折 OOF，所有特徵填補與標準化都在各折 Train 中擬合
+    data = train_data  # 已經標記每筆視窗的 fold
+    y_test = data["stress_label"].astype(int)
+    X_all = data[features].replace([np.inf, -np.inf], np.nan)
+    y_pred = np.full(len(data), -1, dtype=int)
+    y_score = np.full(len(data), np.nan, dtype=float)
+    fold_records = []
     start_time = time.perf_counter()
 
-    model.fit(
-        X_train,
-        y_train
-    )
+    for fold in sorted(data["fold"].unique()):
+        train_idx = np.flatnonzero(data["fold"].to_numpy() != fold)
+        test_idx = np.flatnonzero(data["fold"].to_numpy() == fold)
+        train_subjects = set(data.iloc[train_idx]["participant_id"])
+        test_subjects = set(data.iloc[test_idx]["participant_id"])
+        assert train_subjects.isdisjoint(test_subjects), "Subject leakage detected!"
+        X_train = X_all.iloc[train_idx]
+        X_test = X_all.iloc[test_idx]
+        y_train = y_test.iloc[train_idx]
+        y_fold = y_test.iloc[test_idx]
+        if y_train.nunique() != 2 or y_fold.nunique() != 2:
+            raise ValueError(f"Fold {fold}: both classes required in train/test")
+        all_missing = X_train.columns[X_train.isna().all()].tolist()
+        if all_missing:
+            raise ValueError(f"Fold {fold}: all-missing training features: {all_missing}")
 
-    training_seconds = (
-        time.perf_counter() - start_time
-    )
+        model = Pipeline([
+            ("imputer", SimpleImputer(strategy="median")),
+            ("scaler", StandardScaler()),
+            ("svm", SVC(
+                kernel="rbf", C=args.C, gamma="scale",
+                class_weight="balanced", probability=False,
+                cache_size=args.cache_size, verbose=True,
+                random_state=args.random_state
+            ))
+        ])
+        print(f"\n[SVM {feature_count} Fold {fold}/5] "
+              f"Train subjects={len(train_subjects)}, Test subjects={len(test_subjects)}")
+        model.fit(X_train, y_train)
+        y_pred[test_idx] = model.predict(X_test)
+        y_score[test_idx] = model.decision_function(X_test)
+        fold_cm = confusion_matrix(y_fold, y_pred[test_idx], labels=[0, 1])
+        ftn, ffp, ffn, ftp = fold_cm.ravel()
+        fold_records.append({
+            "fold": int(fold), "train_participants": len(train_subjects),
+            "test_participants": len(test_subjects),
+            "train_windows": len(train_idx), "test_windows": len(test_idx),
+            "accuracy": accuracy_score(y_fold, y_pred[test_idx]),
+            "f1_score": f1_score(y_fold, y_pred[test_idx], zero_division=0),
+            "roc_auc": roc_auc_score(y_fold, y_score[test_idx]),
+            "TN": int(ftn), "FP": int(ffp), "FN": int(ffn), "TP": int(ftp)
+        })
 
-    print("\nTraining completed.")
-
-    print(
-        f"Training time: "
-        f"{training_seconds / 60:.2f} minutes"
-    )
-
-    # --------------------------------------------------------
-    # Predict unseen test participants
-    # --------------------------------------------------------
-
-    print("\nPredicting test data...")
-
-    y_pred = model.predict(
-        X_test
-    )
-
-    # SVM decision scores for ROC-AUC
-    y_score = model.decision_function(
-        X_test
+    assert (y_pred >= 0).all() and np.isfinite(y_score).all()
+    training_seconds = time.perf_counter() - start_time
+    print(f"\nOOF training completed: {training_seconds / 60:.2f} minutes")
+    pd.DataFrame(fold_records).to_csv(
+        os.path.join(output_dir, "fold_results.csv"), index=False
     )
 
     # --------------------------------------------------------
@@ -555,9 +438,10 @@ def train_svm(
 
         "TP": int(tp),
 
-        "training_windows": len(X_train),
+        "training_windows": np.nan,  # OOF 無單一 train set
+        "validation": "5-fold subject-grouped OOF",
 
-        "testing_windows": len(X_test),
+        "testing_windows": len(data),
 
         "training_seconds": training_seconds
     }
@@ -604,13 +488,12 @@ def train_svm(
     # Save individual predictions
     # --------------------------------------------------------
 
-    predictions = test_data[[
-        "participant_id",
-        "source_row",
-        "category",
-        "label",
-        "stress_label"
-    ]].copy()
+    prediction_columns = [
+        "participant_id", "source_row", "fold", "category", "stress_label"
+    ]
+    if "label" in test_data.columns:
+        prediction_columns.insert(-1, "label")
+    predictions = test_data[prediction_columns].copy()
 
     predictions = predictions.rename(
         columns={
@@ -659,6 +542,27 @@ def train_svm(
         ),
 
         index=False
+    )
+
+    # Summarize binary predictions separately for each experimental condition.
+    category_rows = []
+    for category, part in predictions.groupby("category", sort=True):
+        counts = part["prediction_type"].value_counts()
+        tn_c = int(counts.get("TN", 0))
+        fp_c = int(counts.get("FP", 0))
+        fn_c = int(counts.get("FN", 0))
+        tp_c = int(counts.get("TP", 0))
+        category_rows.append({
+            "category": category,
+            "windows": len(part),
+            "TN": tn_c, "FP": fp_c, "FN": fn_c, "TP": tp_c,
+            "false_positive_rate": fp_c / (fp_c + tn_c)
+                if fp_c + tn_c else np.nan,
+            "recall": tp_c / (tp_c + fn_c)
+                if tp_c + fn_c else np.nan,
+        })
+    pd.DataFrame(category_rows).to_csv(
+        os.path.join(output_dir, "category_results.csv"), index=False
     )
 
     # Save false positives separately
@@ -710,7 +614,7 @@ def main(args):
 
     print("Original 32 vs Full 55 Features")
 
-    print("Stress vs Baseline")
+    print("Mental Stress vs Baseline + Physical Activities")
 
     print("=" * 60)
 
@@ -740,8 +644,7 @@ def main(args):
             f"found {len(features_32)}"
         )
 
-    # Original data is only used to identify feature names
-    del data_32
+    # 保留原始32特徵資料，檢查與55特徵的視窗是否一致
 
     # --------------------------------------------------------
     # Load full 55-feature data
@@ -764,6 +667,14 @@ def main(args):
             f"found {len(features_55)}"
         )
 
+    # 32/55 原始 CSV 必須同一受試者、同一視窗、同一標籤
+    keys = ["participant_id", "source_row"]
+    if len(data_32) != len(data_55) or not data_32[keys].equals(data_55[keys]):
+        raise ValueError("32/55 datasets do not have aligned participant/window rows")
+    if not data_32["category"].astype(str).str.strip().str.lower().equals(
+        data_55["category"].astype(str).str.strip().str.lower()
+    ):
+        raise ValueError("32/55 datasets have different categories")
     # Check that original 32 features exist in full 55
     missing_features = set(
         features_32
@@ -784,15 +695,13 @@ def main(args):
     # Use the same full dataset for both experiments
     # --------------------------------------------------------
 
-    data = create_stress_labels(
-        data_55
-    )
+    data = create_stress_labels(data_55)
+    data_32 = create_stress_labels(data_32)
 
-    # Split once and reuse for both models
-    train_data, test_data = split_data(
-        data,
-        args
-    )
+    # 以同一份受試者清單建立折號，32與55使用各自原始特徵值
+    data = split_data(data, args)
+    data_32["fold"] = data["fold"].to_numpy()
+    train_data, test_data = data, data
 
     # --------------------------------------------------------
     # Train SVM 32
@@ -802,9 +711,9 @@ def main(args):
 
     result_32 = train_svm(
 
-        train_data=train_data,
+        train_data=data_32,
 
-        test_data=test_data,
+        test_data=data_32,
 
         features=features_32,
 
